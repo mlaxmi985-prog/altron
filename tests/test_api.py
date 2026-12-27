@@ -1,7 +1,8 @@
 import os
 
 os.environ["ALTRON_OWNER_TOKEN"] = "test-token"
-os.environ.pop("GEMINI_API_KEY", None)
+for name in ("OPENAI", "ANTHROPIC", "GEMINI", "DEEPSEEK"):
+    os.environ.pop(name + "_API_KEY", None)
 os.environ.pop("CORE_WORKER_URL", None)
 
 from fastapi.testclient import TestClient  # noqa: E402
@@ -51,3 +52,23 @@ def test_sync_with_database():
     gone = {**note, "updated": 3, "deleted": True}
     rows = client.post("/sync", json={"notes": [gone]}, headers=AUTH).json()["notes"]
     assert [r["text"] for r in rows if r["id"] == "t1"] == [None]
+
+
+def test_task_kind():
+    assert main.providers.task_kind("fix my python script", "OMEGA") == "code"
+    assert main.providers.task_kind("write a reel script", "MEDIA") == "fast"
+    assert main.providers.task_kind("hello", "OMEGA", "code") == "code"
+
+
+def test_provider_fallback(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "a")
+    monkeypatch.setenv("OPENAI_API_KEY", "o")
+
+    def fake(pid, *_):
+        if pid == "anthropic":
+            raise TimeoutError
+        return "from " + pid
+
+    monkeypatch.setattr(main.providers, "call", fake)
+    data = client.post("/run", json={"command": "debug this"}, headers=AUTH).json()
+    assert data["provider"] == "GPT-6.3 Astra" and data["failures"] == ["Claude Fable 5.2: TimeoutError"]

@@ -19,7 +19,7 @@ export const store = {
   },
 };
 
-export const STORES: StoreName[] = ["notes", "history", "outbox", "logs"];
+export const STORES: StoreName[] = ["notes", "history", "outbox", "logs", "keys"];
 const ram = new Map<StoreName, Map<string, any>>(STORES.map((s) => [s, new Map()]));
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 
@@ -28,8 +28,9 @@ function open(): Promise<IDBDatabase | null> {
     const timer = setTimeout(() => resolve(null), 3000); // never wait forever
     const give = (db: IDBDatabase | null) => { clearTimeout(timer); resolve(db); };
     try {
-      const req = indexedDB.open("altron", 1);
-      req.onupgradeneeded = () => STORES.forEach((s) => req.result.createObjectStore(s, { keyPath: "id" }));
+      const req = indexedDB.open("altron", 2);
+      req.onupgradeneeded = () => STORES.filter((s) => !req.result.objectStoreNames.contains(s))
+        .forEach((s) => req.result.createObjectStore(s, { keyPath: "id" }));
       req.onsuccess = () => {
         req.result.onversionchange = () => { req.result.close(); dbPromise = null; };
         req.result.onclose = () => { dbPromise = null; };

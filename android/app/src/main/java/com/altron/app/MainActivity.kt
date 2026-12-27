@@ -91,7 +91,10 @@ class MainActivity : Activity() {
 
     /** Sends one safely quoted string to a JavaScript function. */
     fun callJs(function: String, argument: String) {
-        runOnUiThread { web.evaluateJavascript("$function(${JSONObject.quote(argument)})", null) }
+        runOnUiThread {
+            // A late network reply must not touch a closed screen
+            if (!isDestroyed) web.evaluateJavascript("$function(${JSONObject.quote(argument)})", null)
+        }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {

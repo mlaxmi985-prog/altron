@@ -5,7 +5,7 @@ export class ApiError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
 }
 export const cloudUrl = () => store.get("url", "");
-export const canCloud = () => !!cloudUrl() && navigator.onLine && !store.get("offline", false);
+export const canCloud = () => !!cloudUrl() && navigator.onLine && store.get<string>("mode", "auto") !== "offline";
 
 export async function api<T>(path: string, body?: unknown, ms = 60000): Promise<T> {
   const ctl = new AbortController();

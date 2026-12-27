@@ -15,7 +15,7 @@
   <section id="core" class="on">
     <div class="row">
       <select id="squad"><option value="">Auto squad</option></select>
-      <button id="modeBtn">Mode: Auto</button>
+      <select id="mode" aria-label="AI mode"><option value="auto">Auto-Route</option><option value="code">Coding/Cyber</option><option value="fast">Multimodal/Fast</option><option value="offline">Offline/Local</option></select>
     </div>
     <div id="feed"></div>
     <div class="row"><input id="cmd" maxlength="4000" placeholder="Command... (try: help)"><button class="main" id="send" style="flex:0 0 70px">Run</button></div>
@@ -59,6 +59,8 @@
     <input id="url" placeholder="https://your-app.onrender.com" inputmode="url">
     <div class="row"><input id="token" type="password" placeholder="Owner token"></div>
     <div class="row"><button class="main" id="saveUrl">Save</button><button id="ping">Test API</button></div>
+    <h3>AI provider keys (stay on this phone)</h3>
+    <div id="providerList"></div>
     <h3>App</h3>
     <div class="row"><button id="theme">Toggle theme</button><button id="clearCache">Clear cache</button></div>
     <div class="row"><button id="reset">Reset app (erases everything)</button></div>

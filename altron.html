@@ -37,7 +37,7 @@ h3{font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:2px;m
   <section id="core" class="on">
     <div class="row">
       <select id="squad"><option value="">Auto squad</option></select>
-      <button id="modeBtn">Mode: Auto</button>
+      <select id="mode" aria-label="AI mode"><option value="auto">Auto-Route</option><option value="code">Coding/Cyber</option><option value="fast">Multimodal/Fast</option><option value="offline">Offline/Local</option></select>
     </div>
     <div id="feed"></div>
     <div class="row"><input id="cmd" maxlength="4000" placeholder="Command... (try: help)"><button class="main" id="send" style="flex:0 0 70px">Run</button></div>
@@ -81,6 +81,8 @@ h3{font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:2px;m
     <input id="url" placeholder="https://your-app.onrender.com" inputmode="url">
     <div class="row"><input id="token" type="password" placeholder="Owner token"></div>
     <div class="row"><button class="main" id="saveUrl">Save</button><button id="ping">Test API</button></div>
+    <h3>AI provider keys (stay on this phone)</h3>
+    <div id="providerList"></div>
     <h3>App</h3>
     <div class="row"><button id="theme">Toggle theme</button><button id="clearCache">Clear cache</button></div>
     <div class="row"><button id="reset">Reset app (erases everything)</button></div>
@@ -120,7 +122,7 @@ h3{font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:2px;m
       }
     }
   };
-  var STORES = ["notes", "history", "outbox", "logs"];
+  var STORES = ["notes", "history", "outbox", "logs", "keys"];
   var ram = new Map(STORES.map((s) => [s, /* @__PURE__ */ new Map()]));
   var dbPromise = null;
   function open() {
@@ -131,8 +133,8 @@ h3{font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:2px;m
         resolve(db);
       };
       try {
-        const req = indexedDB.open("altron", 1);
-        req.onupgradeneeded = () => STORES.forEach((s) => req.result.createObjectStore(s, { keyPath: "id" }));
+        const req = indexedDB.open("altron", 2);
+        req.onupgradeneeded = () => STORES.filter((s) => !req.result.objectStoreNames.contains(s)).forEach((s) => req.result.createObjectStore(s, { keyPath: "id" }));
         req.onsuccess = () => {
           req.result.onversionchange = () => {
             req.result.close();
@@ -197,7 +199,7 @@ h3{font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:2px;m
     }
   };
   var cloudUrl = () => store.get("url", "");
-  var canCloud = () => !!cloudUrl() && navigator.onLine && !store.get("offline", false);
+  var canCloud = () => !!cloudUrl() && navigator.onLine && store.get("mode", "auto") !== "offline";
   async function api(path, body, ms = 6e4) {
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), ms);
@@ -285,6 +287,164 @@ h3{font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:2px;m
       return null;
     }
   }
+
+  // web/src/keys.ts
+  var DEVICE = "device-key";
+  async function deviceKey() {
+    requireSecure();
+    const found = (await dbAll("keys")).find((k) => k.id === DEVICE);
+    if (found?.key) return found.key;
+    const key2 = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+    await dbPut("keys", { id: DEVICE, time: Date.now(), key: key2 });
+    return key2;
+  }
+  async function saveKey(id, value) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await deviceKey(), new TextEncoder().encode(value));
+    await dbPut("keys", { id, time: Date.now(), iv, data, tail: value.slice(-4) });
+  }
+  async function keyFor(id) {
+    try {
+      const row = (await dbAll("keys")).find((k) => k.id === id);
+      if (!row?.iv || !row.data) return null;
+      const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: row.iv }, await deviceKey(), row.data);
+      return new TextDecoder().decode(plain);
+    } catch {
+      return null;
+    }
+  }
+  var removeKey = (id) => dbDel("keys", id);
+  async function keyTails() {
+    const rows = (await dbAll("keys")).filter((k) => k.id !== DEVICE);
+    return Object.fromEntries(rows.map((k) => [k.id, k.tail ?? ""]));
+  }
+
+  // providers.json
+  var providers_default = {
+    providers: {
+      anthropic: { name: "Claude Fable 5.2", model: "claude-fable-5-2", keyName: "ANTHROPIC_API_KEY", modelEnv: "ANTHROPIC_MODEL", host: "api.anthropic.com" },
+      openai: { name: "GPT-6.3 Astra", model: "gpt-6.3-astra", keyName: "OPENAI_API_KEY", modelEnv: "OPENAI_MODEL", host: "api.openai.com" },
+      gemini: { name: "Gemini 4 Neon", model: "gemini-4-neon", keyName: "GEMINI_API_KEY", modelEnv: "GEMINI_MODEL", host: "generativelanguage.googleapis.com" },
+      deepseek: { name: "DeepSeek V4.1 Flash", model: "deepseek-flash", keyName: "DEEPSEEK_API_KEY", modelEnv: "DEEPSEEK_MODEL", host: "api.deepseek.com" }
+    },
+    chains: {
+      code: ["anthropic", "openai", "deepseek", "gemini"],
+      fast: ["gemini", "deepseek", "openai", "anthropic"]
+    },
+    codeSquads: ["CODE", "SEC"],
+    codeKeywords: "\\b(code|coding|debug|bug|error|exception|architecture|python|bash|shell|script\\s+(to|for)|linux|kali|vm|vms|virtual machine|cyber|security|hacking|hacker|ctf|pentest|vulnerability|malware|firewall|nmap|wireshark|sql|api|kotlin|java|javascript|typescript|rust|docker|git)\\b"
+  };
+
+  // web/src/providers.ts
+  var PROVIDERS = providers_default.providers;
+  var PROVIDER_IDS = Object.keys(providers_default.providers);
+  var getMode = () => store.get("mode", "auto");
+  var modelFor = (id) => store.get("model." + id, "") || PROVIDERS[id].model;
+  var CODE = new RegExp(providers_default.codeKeywords, "i");
+  function taskKind(command, squad) {
+    const mode = getMode();
+    if (mode === "code" || mode === "fast") return mode;
+    return providers_default.codeSquads.includes(squad) || CODE.test(command) ? "code" : "fast";
+  }
+  function buildCall(id, key2, q) {
+    const model = modelFor(id);
+    const chat = q.history.flatMap((t) => [
+      { role: "user", content: t.command },
+      { role: "assistant", content: t.reply }
+    ]).concat({ role: "user", content: q.command });
+    if (id === "anthropic") return {
+      url: "https://api.anthropic.com/v1/messages",
+      headers: { "x-api-key": key2, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" },
+      body: { model, max_tokens: 16e3, system: q.system, messages: chat }
+    };
+    if (id === "gemini") return {
+      url: `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+      headers: { "x-goog-api-key": key2 },
+      body: {
+        systemInstruction: { parts: [{ text: q.system }] },
+        contents: chat.map((m) => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] }))
+      }
+    };
+    return {
+      url: id === "openai" ? "https://api.openai.com/v1/chat/completions" : "https://api.deepseek.com/chat/completions",
+      headers: { Authorization: "Bearer " + key2 },
+      body: { model, messages: [{ role: "system", content: q.system }, ...chat] }
+    };
+  }
+  function readText(id, data) {
+    if (id === "anthropic") {
+      if (data.stop_reason === "refusal") return "Claude declined this request.";
+      return (data.content ?? []).filter((b) => b.type === "text").map((b) => b.text).join("");
+    }
+    if (id === "gemini") return (data.candidates?.[0]?.content?.parts ?? []).filter((p) => !p.thought).map((p) => p.text ?? "").join("");
+    return data.choices?.[0]?.message?.content ?? "";
+  }
+  var TIMEOUT = 12e4;
+  var waiting = /* @__PURE__ */ new Map();
+  window.onHttpResult = (json) => {
+    const r = JSON.parse(json);
+    waiting.get(r.id)?.({ status: r.status, body: r.body });
+  };
+  var counter = 0;
+  async function send(call) {
+    const headers = { "Content-Type": "application/json", ...call.headers };
+    const body = JSON.stringify(call.body);
+    if (window.Android) {
+      const id = "r" + Date.now() + "-" + ++counter;
+      return new Promise((resolve) => {
+        const done = (r) => {
+          clearTimeout(timer2);
+          waiting.delete(id);
+          resolve(r);
+        };
+        const timer2 = setTimeout(() => done({ status: 0, body: "" }), TIMEOUT);
+        waiting.set(id, done);
+        window.Android.httpPost(id, call.url, JSON.stringify(headers), body);
+      });
+    }
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), TIMEOUT);
+    try {
+      const res = await fetch(call.url, { method: "POST", headers, body, signal: ctl.signal });
+      return { status: res.status, body: await res.text() };
+    } catch {
+      return { status: 0, body: "" };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  function reason(r) {
+    if (r.status === 0) return "unreachable or timed out";
+    if (r.status === 401 || r.status === 403 || /API_KEY_INVALID|API key not valid/i.test(r.body)) return "invalid key or no access";
+    if (r.status === 402) return "no credit left";
+    if (r.status === 429) return "quota or rate limit reached";
+    if (r.status === 404) return "model not found";
+    return r.status >= 500 ? `provider error (${r.status})` : `request rejected (${r.status})`;
+  }
+  async function callProvider(id, key2, q) {
+    const res = await send(buildCall(id, key2, q));
+    if (res.status !== 200) return { reason: reason(res) };
+    try {
+      const text = readText(id, JSON.parse(res.body));
+      return text ? { text } : { reason: "empty reply" };
+    } catch {
+      return { reason: "unreadable reply" };
+    }
+  }
+  async function askDirect(kind, q) {
+    const failures = [];
+    let tried = false;
+    for (const id of providers_default.chains[kind]) {
+      const key2 = await keyFor(id);
+      if (!key2) continue;
+      tried = true;
+      const out = await callProvider(id, key2, q);
+      if (out.text) return { id, reply: out.text, failures };
+      failures.push({ id, reason: out.reason });
+    }
+    return tried ? { id: null, reply: "", failures } : null;
+  }
+  var describe = (f) => f.map((x) => `${PROVIDERS[x.id].name}: ${x.reason}`).join("; ");
 
   // agents.json
   var agents_default = {
@@ -579,6 +739,28 @@ Queued: ${(await dbAll("outbox")).length}`, done: true };
     }
     return turns;
   }
+  var systemFor = (r) => `You are ALTRON, acting as the '${r.agent}' agent of the ${r.squad} squad. Reply briefly in the user's language. You cannot run commands or change devices, so never claim that you did. For security topics, help with defensive work and the user's own lab only.`;
+  async function askAI(command, r, override) {
+    if (getMode() === "offline") return { note: "Offline/Local mode." };
+    if (!navigator.onLine) return { note: "No internet." };
+    const notes = [];
+    const history = await recentTurns();
+    const kind = taskKind(command, r.squad);
+    const direct = await askDirect(kind, { system: systemFor(r), history, command });
+    if (direct?.failures.length) notes.push("Failed: " + describe(direct.failures) + ".");
+    if (direct?.id) return { answer: { source: PROVIDERS[direct.id].name, reply: direct.reply, route: r }, note: notes.join(" ") };
+    if (canCloud()) {
+      try {
+        const res = await api("/run", { command, squad: override || null, mode: kind, history }, 18e4);
+        if (res.failures?.length) notes.push("Server failed: " + res.failures.join("; ") + ".");
+        if (!res.failed) return { answer: { source: res.provider ? "Cloud · " + res.provider : "Cloud", reply: res.reply, route: res, blocked: res.blocked }, note: notes.join(" ") };
+      } catch (e) {
+        notes.push("Cloud: " + (e instanceof ApiError ? e.message : "server unreachable") + ".");
+      }
+    }
+    if (!direct && !cloudUrl()) notes.push("No API key saved (add one in SETTINGS).");
+    return { note: notes.join(" ") };
+  }
   async function runCommand(raw) {
     const command = raw.trim().slice(0, 4e3);
     if (!command) return toast("Type a command first");
@@ -587,11 +769,11 @@ Queued: ${(await dbAll("outbox")).length}`, done: true };
     let r = route(command, override);
     $("squadBadge").textContent = r.squad + " · " + r.agent;
     const view = card($("feed"), "You → " + r.squad + " / " + r.agent, command + "\n\n…");
-    const finish = (source, reply) => {
+    const finish = (source, reply, spoken = reply) => {
       view.firstChild.textContent = `${source} · ${r.squad} / ${r.agent}`;
       view.lastChild.textContent = command + "\n\n" + reply;
       view.scrollIntoView({ block: "end" });
-      if (store.get("tts", false)) speak(reply);
+      if (store.get("tts", false)) speak(spoken);
     };
     try {
       if (BLOCKED.test(command)) {
@@ -599,45 +781,54 @@ Queued: ${(await dbAll("outbox")).length}`, done: true };
         return log("Blocked a destructive command");
       }
       let why = "";
-      if (!isLocal(command) && canCloud()) {
-        try {
-          const res = await api("/run", { command, squad: override || null, history: await recentTurns() });
-          r = { squad: res.squad, agent: res.agent };
-          finish("CLOUD", res.reply);
-          if (!res.blocked) await saveHistory(command, res.reply, r);
-          return log("Cloud: " + r.squad + "/" + r.agent);
-        } catch (e) {
-          why = e instanceof ApiError ? e.message : "Server unreachable";
-          toast(why + " – using offline mode");
+      if (!isLocal(command)) {
+        const { answer, note } = await askAI(command, r, override);
+        if (store.get("locked", false)) return finish("LOCKED", "Reply discarded: lockdown was activated.");
+        if (answer) {
+          r = { squad: answer.route.squad, agent: answer.route.agent };
+          finish(answer.source, note ? answer.reply + "\n\n⚠ " + note : answer.reply, answer.reply);
+          if (!answer.blocked) await saveHistory(command, answer.reply, r);
+          return log(answer.source + ": " + r.squad + "/" + r.agent);
         }
+        why = note;
+        if (why) toast("Using offline mode");
       }
       const out = await localRun(command, r);
       let reply = out.reply;
       if (!out.done) {
         await dbPut("outbox", { id: uid(), time: Date.now(), squad: override, ...await pack(command) });
-        reply += "\nQueued; it will be sent when the cloud is reachable.";
+        reply += "\nQueued; it will be sent when an AI provider is available.";
       }
-      finish("LOCAL", why ? why + ".\n" + reply : reply);
+      finish("OFFLINE", why ? "⚠ " + why + "\n" + reply : reply);
       if (!isLocal(command)) await saveHistory(command, reply, r);
-      log("Local: " + r.squad + "/" + r.agent);
+      log("Offline: " + r.squad + "/" + r.agent + (why ? " (" + why + ")" : ""));
     } catch (e) {
       finish("ERROR", message(e));
     }
   }
   var flushing = false;
-  async function flushOutbox() {
-    if (flushing || !canCloud() || store.get("locked", false)) return 0;
+  var retryAfter = 0;
+  async function flushOutbox(manual = false) {
+    if (flushing || getMode() === "offline" || !navigator.onLine || store.get("locked", false)) return 0;
+    if (!manual && Date.now() < retryAfter) return 0;
+    if (!canCloud() && !Object.keys(await keyTails()).length) return 0;
     flushing = true;
     let sent = 0;
     try {
       for (const item of await dbAll("outbox")) {
         const command = await unpack(item);
         if (!command) continue;
-        const res = await api("/run", { command, squad: item.squad || null });
-        if (res.blocked && /lockdown/i.test(res.reply)) break;
+        const r = route(command, item.squad);
+        const { answer, note } = await askAI(command, r, item.squad);
+        if (!answer) {
+          retryAfter = Date.now() + 6e5;
+          log("Sync paused: " + note);
+          break;
+        }
+        if (answer.blocked) break;
         await dbDel("outbox", item.id);
-        card($("feed"), `SYNCED · ${res.squad} / ${res.agent}`, command + "\n\n" + res.reply);
-        await saveHistory(command, res.reply, res);
+        card($("feed"), `SYNCED · ${answer.source} · ${answer.route.squad} / ${answer.route.agent}`, command + "\n\n" + answer.reply);
+        await saveHistory(command, answer.reply, answer.route);
         sent++;
       }
     } catch (e) {
@@ -649,6 +840,7 @@ Queued: ${(await dbAll("outbox")).length}`, done: true };
   }
 
   // web/src/main.ts
+  var hasKeys = false;
   window.onVoiceResult = (text) => {
     showTab("core");
     safe(() => runCommand(text));
@@ -721,7 +913,7 @@ Queued: ${(await dbAll("outbox")).length}`, done: true };
     toast("Ran " + b.dataset.job);
   }));
   on("syncBtn", async () => {
-    if (isOwner()) toast("Sent " + await flushOutbox() + " queued command(s)");
+    if (isOwner()) toast("Sent " + await flushOutbox(true) + " queued command(s)");
   });
   on("bgBtn", () => {
     if (!isOwner()) return;
@@ -743,7 +935,7 @@ Queued: ${(await dbAll("outbox")).length}`, done: true };
     input("pass").value = "";
     await renderNotes();
     toast("Encryption unlocked");
-    safe(flushOutbox);
+    safe(() => flushOutbox(true));
   });
   on("saveNote", async () => {
     const box = $("note"), text = box.value.trim();
@@ -796,7 +988,7 @@ Queued: ${(await dbAll("outbox")).length}`, done: true };
   on("saveUrl", () => {
     if (isOwner() && saveCloud()) {
       toast("Settings saved");
-      safe(flushOutbox);
+      safe(() => flushOutbox(true));
     }
   });
   on("ping", async () => {
@@ -839,14 +1031,82 @@ Queued: ${(await dbAll("outbox")).length}`, done: true };
     clearScreen();
     paint();
     await renderNotes();
+    $("providerList").textContent = "";
+    buildProviders();
+    await paintKeys();
     toast("App reset");
   });
+  function buildProviders() {
+    for (const id of PROVIDER_IDS) {
+      const info = PROVIDERS[id];
+      const box = document.createElement("div");
+      box.className = "card";
+      const title = document.createElement("small");
+      title.id = "state-" + id;
+      const key2 = document.createElement("input");
+      key2.type = "password";
+      key2.id = "key-" + id;
+      key2.placeholder = info.keyName;
+      key2.autocomplete = "off";
+      const model = document.createElement("input");
+      model.id = "model-" + id;
+      model.value = modelFor(id);
+      model.setAttribute("aria-label", info.name + " model ID");
+      const row = document.createElement("div");
+      row.className = "row";
+      const button = (label, fn) => {
+        const b = document.createElement("button");
+        b.textContent = label;
+        b.dataset.act = label.toLowerCase() + "-" + id;
+        on(b, fn);
+        row.append(b);
+        return b;
+      };
+      button("Save", async () => {
+        if (!isOwner()) return;
+        const value = key2.value.trim(), name = model.value.trim();
+        if (value && /\s/.test(value)) return toast("A key cannot contain spaces");
+        store.set("model." + id, name === info.model ? "" : name);
+        if (value) await saveKey(id, value);
+        key2.value = "";
+        model.value = modelFor(id);
+        await paintKeys();
+        toast(info.name + " saved");
+        safe(() => flushOutbox(true));
+      });
+      button("Test", async () => {
+        if (!isOwner()) return;
+        const value = await keyFor(id);
+        if (!value) return toast("Save a key first");
+        if (getMode() === "offline" || !navigator.onLine) return toast("Offline: cannot test");
+        toast("Testing " + info.name + "…");
+        const out = await callProvider(id, value, { system: "Reply with OK.", history: [], command: "OK?" });
+        toast(info.name + (out.text ? " works" : " failed: " + out.reason));
+      });
+      button("Remove", async () => {
+        if (!isOwner()) return;
+        await removeKey(id);
+        await paintKeys();
+        toast(info.name + " key removed");
+      });
+      box.append(title, key2, model, row);
+      $("providerList").append(box);
+    }
+  }
+  async function paintKeys() {
+    const tails = await keyTails();
+    for (const id of PROVIDER_IDS) $("state-" + id).textContent = PROVIDERS[id].name + (id in tails ? ` · saved ••••${tails[id]}` : " · no key");
+    hasKeys = Object.keys(tails).length > 0;
+    paint();
+  }
   function paint() {
     const locked = store.get("locked", false);
     document.body.classList.toggle("minimal", store.get("minimal", false));
-    $("netBadge").textContent = locked ? "LOCKED" : canCloud() ? "CLOUD" : "OFFLINE";
-    $("netBadge").style.color = locked ? "var(--bad)" : canCloud() ? "var(--ok)" : "var(--dim)";
-    $("modeBtn").textContent = "Mode: " + (store.get("offline", false) ? "Offline" : "Auto");
+    const online = getMode() !== "offline" && navigator.onLine;
+    const label = locked ? "LOCKED" : !online ? "OFFLINE" : hasKeys ? "AI KEYS" : canCloud() ? "CLOUD" : "NO KEY";
+    $("netBadge").textContent = label;
+    $("netBadge").style.color = locked ? "var(--bad)" : label === "AI KEYS" || label === "CLOUD" ? "var(--ok)" : "var(--dim)";
+    $("mode").value = getMode();
     $("ttsBtn").textContent = "Voice reply: " + (store.get("tts", false) ? "On" : "Off");
     $("bgBtn").textContent = "Background check: " + (store.get("background", false) ? "On" : "Off");
     $("pinBtn").textContent = !savedPin() ? "Set PIN" : verified ? "Verified" : "Verify";
@@ -868,12 +1128,15 @@ Background check: ${d.lastCheck}`;
   }
   async function paintHud() {
     paintDevice();
+    const saved = Object.keys(await keyTails()).map((id) => PROVIDERS[id]?.name).filter(Boolean);
     $("stats").textContent = `Active: ${$("squadBadge").textContent}
 Network: ${navigator.onLine ? "online" : "offline"}
 System: ${store.get("locked", false) ? "locked" : "ready"}
 Latency: ${store.get("latency", null) ?? "–"} ms
 Queued: ${(await dbAll("outbox")).length}
-Agents: ${AGENT_COUNT}`;
+Agents: ${AGENT_COUNT}
+AI mode: ${getMode()}
+Phone keys: ${saved.join(", ") || "none"}`;
     $("localLogs").textContent = (await dbAll("logs")).slice(-20).reverse().map((l) => new Date(l.time).toLocaleTimeString() + "  " + l.message).join("\n") || "No logs yet.";
   }
   var fetching = false;
@@ -911,20 +1174,20 @@ Agents: ${AGENT_COUNT}`;
     await refreshHud();
     toast("Refreshed");
   });
-  on("modeBtn", () => {
-    store.set("offline", !store.get("offline", false));
+  $("mode").addEventListener("change", () => safe(async () => {
+    store.set("mode", $("mode").value);
     paint();
-    toast(store.get("offline", false) ? "Offline mode" : "Auto mode");
-    safe(flushOutbox);
-  });
-  async function send() {
+    toast("Mode: " + $("mode").selectedOptions[0].text);
+    await flushOutbox(true);
+  }));
+  async function send2() {
     const v = input("cmd").value;
     input("cmd").value = "";
     await runCommand(v);
   }
-  on("send", send);
+  on("send", send2);
   input("cmd").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") safe(send);
+    if (e.key === "Enter") safe(send2);
   });
   initCommands({ showTab, setLock });
   var squadList = $("squad");
@@ -933,16 +1196,19 @@ Agents: ${AGENT_COUNT}`;
   input("token").value = store.get("token", "");
   addEventListener("online", () => {
     paint();
-    safe(flushOutbox);
+    safe(() => flushOutbox(true));
   });
   addEventListener("offline", paint);
   setInterval(() => {
     paint();
-    safe(flushOutbox);
+    safe(() => flushOutbox());
     if ($("hud").classList.contains("on") && !document.hidden) safe(refreshHud);
   }, 3e4);
-  paint();
-  safe(flushOutbox);
+  buildProviders();
+  safe(async () => {
+    await paintKeys();
+    await flushOutbox();
+  });
 })();
 </script>
 </body>

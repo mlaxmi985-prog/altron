@@ -1,6 +1,8 @@
 // Command pipeline: route, try the cloud, fall back to offline, queue for later
 import { api, ApiError, canCloud, cloudUrl } from "./api";
 import { pack, unpack } from "./crypto";
+import { keyTails } from "./keys";
+import { askDirect, describe, getMode, PROVIDERS, taskKind } from "./providers";
 import { BLOCKED, route } from "./router";
 import { dbAll, dbDel, dbPut, log, store, trim, uid } from "./storage";
 import type { LocalResult, Route, RunResult } from "./types";
@@ -40,6 +42,35 @@ async function recentTurns(): Promise<{ command: string; reply: string }[]> {
   return turns;
 }
 
+const systemFor = (r: Route) =>
+  `You are ALTRON, acting as the '${r.agent}' agent of the ${r.squad} squad. Reply briefly in the user's language. ` +
+  "You cannot run commands or change devices, so never claim that you did. " +
+  "For security topics, help with defensive work and the user's own lab only.";
+
+interface Answer { source: string; reply: string; route: Route; blocked?: boolean }
+/** Phone keys first, then the cloud backend. `note` explains every failure. */
+async function askAI(command: string, r: Route, override: string): Promise<{ answer?: Answer; note: string }> {
+  if (getMode() === "offline") return { note: "Offline/Local mode." };
+  if (!navigator.onLine) return { note: "No internet." };
+  const notes: string[] = [];
+  const history = await recentTurns();
+  const kind = taskKind(command, r.squad);
+  const direct = await askDirect(kind, { system: systemFor(r), history, command });
+  if (direct?.failures.length) notes.push("Failed: " + describe(direct.failures) + ".");
+  if (direct?.id) return { answer: { source: PROVIDERS[direct.id].name, reply: direct.reply, route: r }, note: notes.join(" ") };
+  if (canCloud()) {
+    try {
+      const res = await api<RunResult>("/run", { command, squad: override || null, mode: kind, history }, 180000);
+      if (res.failures?.length) notes.push("Server failed: " + res.failures.join("; ") + ".");
+      if (!res.failed) return { answer: { source: res.provider ? "Cloud · " + res.provider : "Cloud", reply: res.reply, route: res, blocked: res.blocked }, note: notes.join(" ") };
+    } catch (e) {
+      notes.push("Cloud: " + (e instanceof ApiError ? e.message : "server unreachable") + ".");
+    }
+  }
+  if (!direct && !cloudUrl()) notes.push("No API key saved (add one in SETTINGS).");
+  return { note: notes.join(" ") };
+}
+
 export async function runCommand(raw: string): Promise<void> {
   const command = raw.trim().slice(0, 4000);
   if (!command) return toast("Type a command first");
@@ -48,55 +79,60 @@ export async function runCommand(raw: string): Promise<void> {
   let r = route(command, override);
   $("squadBadge").textContent = r.squad + " · " + r.agent;
   const view = card($("feed"), "You → " + r.squad + " / " + r.agent, command + "\n\n…");
-  const finish = (source: string, reply: string) => {
+  const finish = (source: string, reply: string, spoken = reply) => {
     view.firstChild!.textContent = `${source} · ${r.squad} / ${r.agent}`;
     view.lastChild!.textContent = command + "\n\n" + reply;
     view.scrollIntoView({ block: "end" });
-    if (store.get("tts", false)) speak(reply);
+    if (store.get("tts", false)) speak(spoken);
   };
   try {
     if (BLOCKED.test(command)) { finish("GUARD", "Guard firewall blocked this destructive command."); return log("Blocked a destructive command"); }
     let why = "";
-    if (!isLocal(command) && canCloud()) {
-      try {
-        const res = await api<RunResult>("/run", { command, squad: override || null, history: await recentTurns() });
-        r = { squad: res.squad, agent: res.agent };
-        finish("CLOUD", res.reply);
-        if (!res.blocked) await saveHistory(command, res.reply, r);
-        return log("Cloud: " + r.squad + "/" + r.agent);
-      } catch (e) {
-        why = e instanceof ApiError ? e.message : "Server unreachable";
-        toast(why + " – using offline mode");
+    if (!isLocal(command)) {
+      const { answer, note } = await askAI(command, r, override);
+      if (store.get("locked", false)) return finish("LOCKED", "Reply discarded: lockdown was activated.");
+      if (answer) {
+        r = { squad: answer.route.squad, agent: answer.route.agent };
+        finish(answer.source, note ? answer.reply + "\n\n⚠ " + note : answer.reply, answer.reply);
+        if (!answer.blocked) await saveHistory(command, answer.reply, r);
+        return log(answer.source + ": " + r.squad + "/" + r.agent);
       }
+      why = note;
+      if (why) toast("Using offline mode");
     }
     const out = await localRun(command, r);
     let reply = out.reply;
     if (!out.done) {
       await dbPut("outbox", { id: uid(), time: Date.now(), squad: override, ...await pack(command) });
-      reply += "\nQueued; it will be sent when the cloud is reachable.";
+      reply += "\nQueued; it will be sent when an AI provider is available.";
     }
-    finish("LOCAL", why ? why + ".\n" + reply : reply);
+    finish("OFFLINE", why ? "⚠ " + why + "\n" + reply : reply);
     if (!isLocal(command)) await saveHistory(command, reply, r);
-    log("Local: " + r.squad + "/" + r.agent);
+    log("Offline: " + r.squad + "/" + r.agent + (why ? " (" + why + ")" : ""));
   } catch (e) {
     finish("ERROR", message(e));
   }
 }
 
 let flushing = false;
-export async function flushOutbox(): Promise<number> {
-  if (flushing || !canCloud() || store.get("locked", false)) return 0;
+let retryAfter = 0; // pause automatic retries after a failure, to protect your quota
+export async function flushOutbox(manual = false): Promise<number> {
+  if (flushing || getMode() === "offline" || !navigator.onLine || store.get("locked", false)) return 0;
+  if (!manual && Date.now() < retryAfter) return 0;
+  if (!canCloud() && !Object.keys(await keyTails()).length) return 0;
   flushing = true;
   let sent = 0;
   try {
     for (const item of await dbAll("outbox")) {
       const command = await unpack(item);
       if (!command) continue; // encrypted: waits for the passphrase
-      const res = await api<RunResult>("/run", { command, squad: item.squad || null });
-      if (res.blocked && /lockdown/i.test(res.reply)) break;
+      const r = route(command, item.squad);
+      const { answer, note } = await askAI(command, r, item.squad);
+      if (!answer) { retryAfter = Date.now() + 600000; log("Sync paused: " + note); break; }
+      if (answer.blocked) break;
       await dbDel("outbox", item.id);
-      card($("feed"), `SYNCED · ${res.squad} / ${res.agent}`, command + "\n\n" + res.reply);
-      await saveHistory(command, res.reply, res);
+      card($("feed"), `SYNCED · ${answer.source} · ${answer.route.squad} / ${answer.route.agent}`, command + "\n\n" + answer.reply);
+      await saveHistory(command, answer.reply, answer.route);
       sent++;
     }
   } catch (e) { log("Sync paused: " + message(e)); }

@@ -2,7 +2,7 @@
 
 Android command center with a cloud AI backend and an offline fallback.
 37 agents: **ALTRON-OMEGA** (supervisor) and 36 squad agents. An agent is a role
-chosen by keyword routing and given to one Gemini model, not a separate program.
+chosen by keyword routing and given to the selected AI model, not a separate program.
 
 ## Layout
 | Path | What it is |
@@ -29,13 +29,27 @@ sync the Vault before that). To keep one key, add your keystore (alias
 | Variable | Required | Meaning |
 |---|---|---|
 | `ALTRON_OWNER_TOKEN` | yes | A long random password you choose |
-| `GEMINI_API_KEY` | for AI | From Google AI Studio |
-| `GEMINI_MODEL` | no | Default `gemini-3.8-flash` |
+| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY` | at least one for cloud AI | Server-side provider keys |
+| `ANTHROPIC_MODEL`, `OPENAI_MODEL`, `GEMINI_MODEL`, `DEEPSEEK_MODEL` | no | Override the model ID |
 | `DATABASE_URL` | no | Supabase connection string (session pooler) |
 | `GITHUB_REPO` | no | `user/altron`, for the hourly repo check |
 | `CORE_WORKER_URL` | no | e.g. `http://127.0.0.1:8787` |
 
 Then in the app: SETTINGS, enter the https URL and token, **Test API**.
+
+## AI providers
+Add keys in the app's SETTINGS. No backend is needed for this.
+
+| Task (Auto-Route) | Order tried |
+|---|---|
+| Coding, debugging, architecture, security labs | Claude Fable 5.2, GPT-6.3 Astra, DeepSeek V4.1 Flash, Gemini 4 Neon |
+| Chat, scripts, prompts | Gemini 4 Neon, DeepSeek V4.1 Flash, GPT-6.3 Astra, Claude Fable 5.2 |
+
+Providers without a key are skipped. Edit `providers.json` to change the order.
+Phone keys are encrypted in the app's IndexedDB and left out of exports and
+sync. That protects stored data, not a compromised phone, so set spending limits
+with each provider. Gemini 4 Neon needs a paid Gemini API project.
+Requests are text only; image and file input are not supported yet.
 
 ## Database
 Run `schema.sql` in the Supabase SQL editor **before** setting `DATABASE_URL`

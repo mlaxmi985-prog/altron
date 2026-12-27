@@ -4,7 +4,6 @@ import json
 import logging
 import os
 import re
-import threading
 import time
 import urllib.request
 from collections import deque
@@ -15,16 +14,13 @@ from pathlib import Path
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from google import genai
-from google.genai import types
 from pydantic import BaseModel, Field
 
 import db
+import providers
 
 # ---------- Settings from environment variables ----------
 OWNER_TOKEN = os.getenv("ALTRON_OWNER_TOKEN", "")
-API_KEY = os.getenv("GEMINI_API_KEY", "")
-MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 GITHUB_REPO = os.getenv("GITHUB_REPO", "")  # "user/altron" (public repo)
 
 # ---------- 37 agents: ALTRON-OMEGA supervisor + 36 squad agents ----------
@@ -80,8 +76,8 @@ def job_heartbeat():
 
 def job_health():
     problems = []
-    if not API_KEY:
-        problems.append("GEMINI_API_KEY missing")
+    if not providers.configured():
+        problems.append("no AI provider key set")
     if not OWNER_TOKEN:
         problems.append("ALTRON_OWNER_TOKEN missing")
     commit = os.getenv("RENDER_GIT_COMMIT") or os.getenv("RAILWAY_GIT_COMMIT_SHA")
@@ -162,6 +158,7 @@ class Turn(BaseModel):
 class RunRequest(BaseModel):
     command: str = Field(min_length=1, max_length=4000)
     squad: str | None = None
+    mode: str | None = None
     history: list[Turn] = Field(default_factory=list, max_length=6)
 
 
@@ -193,22 +190,6 @@ class SyncRequest(BaseModel):
     keys: Keys | None = None
 
 
-_client = None
-_client_lock = threading.Lock()
-
-
-def ask_gemini(prompt, system):
-    global _client
-    with _client_lock:
-        if _client is None:
-            _client = genai.Client(api_key=API_KEY,
-                                   http_options=types.HttpOptions(timeout=45000))
-    res = _client.models.generate_content(
-        model=MODEL, contents=prompt,
-        config=types.GenerateContentConfig(system_instruction=system))
-    return res.text or "The model returned no text."
-
-
 @app.get("/")
 @app.get("/health")
 def health():
@@ -218,7 +199,7 @@ def health():
 @app.get("/status", dependencies=[Depends(owner)])
 def status():
     return {"locked": STATE["locked"], "requests": STATE["requests"],
-            "ai": bool(API_KEY), "model": MODEL, "database": db.enabled(),
+            "ai": bool(providers.configured()), "providers": providers.configured(), "database": db.enabled(),
             "uptime": int(time.time() - STATE["started"])}
 
 
@@ -296,9 +277,9 @@ def run(body: RunRequest):
         return {**base, "reply": "Guard firewall blocked this destructive command.", "blocked": True}
     STATE["requests"] += 1
     log("RUN", f"{squad}/{agent} ({len(body.command)} chars)")  # text is not logged
-    if not API_KEY:
-        return {**base, "reply": "Routed, but AI is off: set GEMINI_API_KEY on the server."}
-    past = "".join(f"User: {t.command}\nALTRON: {t.reply}\n" for t in body.history)
+    if not providers.configured():
+        return {**base, "failed": True, "reply": "",
+                "failures": ["no provider key set on the server"]}
     if squad == OMEGA["squad"]:
         roster = "; ".join(f"{name}: {', '.join(agents)}" for name, agents in SQUADS.items())
         role = ("You are ALTRON-OMEGA, the master supervisor. Handle general requests and "
@@ -306,9 +287,11 @@ def run(body: RunRequest):
     else:
         role = f"You are ALTRON, acting as the '{agent}' agent of the {squad} squad."
     system = (role + " Reply briefly in the user's language. You cannot run commands "
-              "or change devices, so never claim that you did.")
-    try:
-        return {**base, "reply": ask_gemini(past + "User: " + body.command, system)}
-    except Exception as err:
-        log("ERROR", f"Model call failed: {type(err).__name__}")
-        raise HTTPException(502, f"AI model call failed ({type(err).__name__})")
+              "or change devices, so never claim that you did. For security topics, "
+              "help with defensive work and the user's own lab only.")
+    turns = [(t.command, t.reply) for t in body.history]
+    kind = providers.task_kind(body.command, squad, body.mode)
+    name, reply, failures = providers.ask(kind, system, turns, body.command)
+    if failures:
+        log("ERROR", "Provider failures: " + "; ".join(failures))
+    return {**base, "reply": reply, "provider": name, "failures": failures, "failed": name is None}

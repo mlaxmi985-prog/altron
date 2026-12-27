@@ -17,6 +17,10 @@ class AltronBridge(private val activity: MainActivity, private val voice: VoiceC
     fun saveFile(name: String, content: String) = activity.runOnUiThread { activity.exportFile(name, content) }
 
     @JavascriptInterface
+    fun httpPost(id: String, url: String, headersJson: String, body: String) =
+        ProviderHttp.post(id, url, headersJson, body) { activity.callJs("onHttpResult", it) }
+
+    @JavascriptInterface
     fun deviceInfo(): String = DeviceChecks.report(activity)
 
     @JavascriptInterface
